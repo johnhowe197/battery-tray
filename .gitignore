@@ -5,3 +5,4 @@ build/
 *.log
 BatteryTray.ini
 .vs/
+tools/
