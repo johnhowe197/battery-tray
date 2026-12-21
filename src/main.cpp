@@ -38,7 +38,8 @@ using namespace Gdiplus;
 
 #define WM_TRAY (WM_APP + 1)
 #define TRAY_ID 1
-#define POLL_MS 15000
+static volatile LONG g_poll_min = 15;      /* scan interval in minutes (settings) */
+#define POLL_MS ((ULONGLONG)g_poll_min * 60000ULL)
 
 typedef struct {
     WCHAR name[64];
@@ -138,6 +139,8 @@ static int kind_from_name(const WCHAR *n) {
     if (wcsstr(n, L"鼠标") || wcsstr(n, L"Mouse") || wcsstr(n, L"mouse")) return 1;
     if (wcsstr(n, L"Trackball") || wcsstr(n, L"TrackMan") || wcsstr(n, L"轨迹球")) return 1;
     if (wcsstr(n, L"键盘") || wcsstr(n, L"Keyboard") || wcsstr(n, L"keyboard")) return 2;
+    if (wcsstr(n, L"麦克风") || wcsstr(n, L"话筒") || wcsstr(n, L"Microphone") || wcsstr(n, L"microphone") ||
+        wcsstr(n, L" Mic") || wcsstr(n, L"MIC")) return 5;
     if (wcsstr(n, L"耳机") || wcsstr(n, L"Headset") || wcsstr(n, L"Headphone")) return 3;
     if (wcsstr(n, L"手柄") || wcsstr(n, L"Gamepad") || wcsstr(n, L"Controller")) return 4;
     return 0;
@@ -182,6 +185,11 @@ static void load_settings(void) {
     g_ovx = (int)GetPrivateProfileIntW(L"ui", L"x", -1, g_ini);
     g_ovy = (int)GetPrivateProfileIntW(L"ui", L"y", -1, g_ini);
     if (g_style < 0 || g_style > 2) g_style = 0;
+    {
+        int pm = (int)GetPrivateProfileIntW(L"ui", L"poll_min", 15, g_ini);
+        if (pm < 1 || pm > 240) pm = 15;
+        g_poll_min = pm;
+    }
     g_deleted_count = 0;
     {
         WCHAR dbuf[1024] = {0};
@@ -236,6 +244,10 @@ static void save_settings(void) {
     _snwprintf(pb, 7, L"%d", g_show_pct);
     pb[7] = 0;
     WritePrivateProfileStringW(L"ui", L"pct", pb, g_ini);
+    WCHAR qb[8];
+    _snwprintf(qb, 7, L"%d", (int)g_poll_min);
+    qb[7] = 0;
+    WritePrivateProfileStringW(L"ui", L"poll_min", qb, g_ini);
 
     WCHAR joined[1024] = {0};
     for (int i = 0; i < g_hidden_count; ++i) {
@@ -258,33 +270,6 @@ static void save_settings(void) {
     _snwprintf(pos, 31, L"%d", g_ovy);
     pos[31] = 0;
     WritePrivateProfileStringW(L"ui", L"y", pos, g_ini);
-}
-
-static int autostart_get(void) {
-    HKEY key;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                      0, KEY_READ, &key) != ERROR_SUCCESS) return 0;
-    WCHAR buf[MAX_PATH * 2];
-    DWORD sz = sizeof(buf), type = 0;
-    int on = (RegQueryValueExW(key, L"BatteryTray", NULL, &type, (BYTE *)buf, &sz) == ERROR_SUCCESS);
-    RegCloseKey(key);
-    return on;
-}
-
-static void autostart_set(int on) {
-    HKEY key;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                        0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL) != ERROR_SUCCESS) return;
-    if (on) {
-        WCHAR exe[MAX_PATH] = {0}, val[MAX_PATH + 4] = {0};
-        GetModuleFileNameW(NULL, exe, MAX_PATH);
-        _snwprintf(val, MAX_PATH + 3, L"\"%ls\"", exe);
-        RegSetValueExW(key, L"BatteryTray", 0, REG_SZ, (BYTE *)val,
-                       (DWORD)((wcslen(val) + 1) * sizeof(WCHAR)));
-    } else {
-        RegDeleteValueW(key, L"BatteryTray");
-    }
-    RegCloseKey(key);
 }
 
 /* ------------------------------------------------------------- Logitech HID++ */
@@ -543,6 +528,13 @@ static HANDLE rap_find_open(void) {
 
 static DWORD WINAPI rap_listener(LPVOID param) {
     (void)param;
+    {   /* restore last known value so the mouse shows right after a restart */
+        int last = (int)GetPrivateProfileIntW(L"rapoo", L"last", -1, g_ini);
+        if (last >= 0 && last <= 100) {
+            InterlockedExchange(&g_rap_pct, last);
+            g_rap_ts = GetTickCount64();
+        }
+    }
     for (;;) {
         if (g_rap_handle == INVALID_HANDLE_VALUE) {
             g_rap_handle = rap_find_open();
@@ -559,11 +551,15 @@ static DWORD WINAPI rap_listener(LPVOID param) {
             if (in[6] != last_logged) {
                 last_logged = in[6];
                 bt_log(L"rapoo %d%%", (int)in[6]);
+                WCHAR nb[8];
+                _snwprintf(nb, 7, L"%d", (int)in[6]);
+                nb[7] = 0;
+                WritePrivateProfileStringW(L"rapoo", L"last", nb, g_ini);
             }
             InterlockedExchange(&g_rap_pct, in[6]);
             InterlockedExchange(&g_rap_chg, (in[5] == 2));
             g_rap_ts = GetTickCount64();
-        } else if (g_rap_ts && GetTickCount64() - g_rap_ts > 600000ULL) {
+        } else if (g_rap_ts && GetTickCount64() - g_rap_ts > 3600000ULL) {
             CloseHandle(g_rap_handle);
             g_rap_handle = INVALID_HANDLE_VALUE;
         }
@@ -572,7 +568,7 @@ static DWORD WINAPI rap_listener(LPVOID param) {
 }
 
 static void scan_rapoo(void) {
-    if (g_rap_pct >= 0 && GetTickCount64() - g_rap_ts < 20000ULL) {
+    if (g_rap_pct >= 0 && GetTickCount64() - g_rap_ts < 3600000ULL) {
         add_dev(L"Rapoo MT760", (int)g_rap_pct, (int)g_rap_chg, 1);
     }
 }
@@ -682,7 +678,11 @@ static void scan_bluetooth(void) {
         }
         clean_name(raw);
         if (!raw[0]) continue;
-        add_dev(raw, val, 0, is_headset ? 3 : 0);
+        {
+            int k = kind_from_name(raw);
+            if (k != 5) k = is_headset ? 3 : k;
+            add_dev(raw, val, 0, k);
+        }
     }
     SetupDiDestroyDeviceInfoList(set);
 }
@@ -834,7 +834,7 @@ static void rescan(void) {
         for (int i = 0; i < g_scan_count; ++i)
             if (_wcsicmp(g_scan[i].name, cache[j].name) == 0) { present = 1; break; }
         if (present) continue;
-        if (cache[j].miss < 8) {          /* ~2 minutes of polling missed it */
+        if (cache[j].miss < 1) {          /* keep one missed 10-min cycle, then drop */
             add_dev(cache[j].name, cache[j].pct, cache[j].chg, cache[j].kind);
             cache[j].miss++;
         }
@@ -862,7 +862,8 @@ static DWORD WINAPI scan_worker(LPVOID param) {
         rescan();
         if (g_hwnd) PostMessageW(g_hwnd, WM_SCAN_DONE, 0, 0);
         ULONGLONG spent = GetTickCount64() - t0;
-        DWORD wait = (spent >= POLL_MS) ? 1000u : (DWORD)(POLL_MS - spent);
+        ULONGLONG poll = POLL_MS;
+        DWORD wait = (spent >= poll) ? 1000u : (DWORD)(poll - spent);
         DWORD w = WaitForSingleObject(g_wake, wait);
         if (w == WAIT_OBJECT_0) ResetEvent(g_wake);
     }
@@ -955,7 +956,6 @@ static void show_menu(void) {
         }
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING | (autostart_get() ? MF_CHECKED : 0), 20, L"开机自启");
     AppendMenuW(menu, MF_STRING, 30, L"重置位置");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, 3, L"退出");
@@ -980,8 +980,6 @@ static void show_menu(void) {
             SetWindowPos(g_overlay, HWND_TOPMOST, ax, ay, aw, ah,
                          SWP_SHOWWINDOW | SWP_NOACTIVATE);
         }
-    } else if (cmd == 20) {
-        autostart_set(!autostart_get());
     } else if (cmd >= 250 && cmd < 258 && (cmd - 250) < g_dev_count) {
         deleted_add(g_devs[cmd - 250].name);
         save_settings();
@@ -1149,7 +1147,8 @@ static void overlay_render(void) {
     Graphics g(&bmp);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetTextRenderingHint(TextRenderingHintAntiAlias);
-    g.Clear(Color(0, 0, 0, 0));
+    /* alpha=1 background: invisible, but keeps the whole window hit-testable */
+    g.Clear(Color(1, 0, 0, 0));
 
     int lowest = -1, charging = 0;
     for (int i = 0; i < g_dev_count; ++i) {
@@ -1223,6 +1222,7 @@ static void overlay_render(void) {
                 case 2: glyph[0] = 0xE765; break;   /* keyboard */
                 case 3: glyph[0] = 0xE7F6; break;   /* headset */
                 case 4: glyph[0] = 0xE7FC; break;   /* gamepad */
+                case 5: glyph[0] = 0xE720; break;   /* microphone */
                 default: glyph[0] = 0xE7C9; break;  /* generic */
             }
             BYTE ir2 = fg, ig2 = fg, ib2 = fg;
@@ -1390,11 +1390,32 @@ static void settings_build(HWND h) {
     SendMessageW(pct_cb, BM_SETCHECK, g_show_pct ? BST_CHECKED : BST_UNCHECKED, 0);
     y += 26;
 
-    HWND auto_cb = CreateWindowW(L"BUTTON", L"开机自启", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                 20, y, 160, 22, h, (HMENU)(INT_PTR)310, inst, NULL);
-    SendMessageW(auto_cb, WM_SETFONT, (WPARAM)font, TRUE);
-    SendMessageW(auto_cb, BM_SETCHECK, autostart_get() ? BST_CHECKED : BST_UNCHECKED, 0);
-    y += 34;
+
+    HWND pl = CreateWindowW(L"STATIC", L"刷新间隔：", WS_CHILD | WS_VISIBLE,
+                            20, y + 3, 80, 20, h, NULL, inst, NULL);
+    SendMessageW(pl, WM_SETFONT, (WPARAM)font, TRUE);
+    HWND pc = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+                            100, y, 120, 200, h, (HMENU)(INT_PTR)340, inst, NULL);
+    SendMessageW(pc, WM_SETFONT, (WPARAM)font, TRUE);
+    {
+        static const int mins[] = {1, 5, 10, 15, 30, 60};
+        int sel = -1;
+        for (int i = 0; i < 6; ++i) {
+            WCHAR t[24];
+            _snwprintf(t, 23, L"%d 分钟", mins[i]);
+            t[23] = 0;
+            SendMessageW(pc, CB_ADDSTRING, 0, (LPARAM)t);
+            if (mins[i] == (int)g_poll_min) sel = i;
+        }
+        if (sel < 0) {
+            WCHAR t[24];
+            _snwprintf(t, 23, L"%d 分钟", (int)g_poll_min);
+            t[23] = 0;
+            sel = (int)SendMessageW(pc, CB_ADDSTRING, 0, (LPARAM)t);
+        }
+        SendMessageW(pc, CB_SETCURSEL, sel, 0);
+    }
+    y += 38;
 
     struct { const WCHAR *text; int id; } btns[] = {
         {L"立即刷新", 320}, {L"重置位置", 321}, {L"关闭", 322}
@@ -1424,11 +1445,20 @@ static LRESULT CALLBACK settings_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             update_tray();
             return 0;
         }
-        if (id == 310) { autostart_set(!autostart_get()); return 0; }
         if (id == 330) {
             g_show_pct = !g_show_pct;
             save_settings();
             update_tray();
+            return 0;
+        }
+        if (id == 340 && HIWORD(wp) == CBN_SELCHANGE) {
+            static const int mins[] = {1, 5, 10, 15, 30, 60};
+            int s = (int)SendMessageW((HWND)lp, CB_GETCURSEL, 0, 0);
+            if (s >= 0 && s < 6) {
+                g_poll_min = mins[s];
+                save_settings();
+                if (g_wake) SetEvent(g_wake);   /* re-arm the wait with the new interval */
+            }
             return 0;
         }
         if (id == 320) { if (g_wake) SetEvent(g_wake); return 0; }
@@ -1474,7 +1504,7 @@ static void settings_open(void) {
     RegisterClassExW(&wc);
     RECT wa;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    int w = 380, h = 140 + (g_dev_count > 0 ? g_dev_count : 1) * 24 + 120;
+    int w = 380, h = 140 + (g_dev_count > 0 ? g_dev_count : 1) * 24 + 130;
     g_settings = CreateWindowExW(0, L"BatteryTraySettings", L"无线外设电量 — 设置",
                                  WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
                                  wa.right - w - 40, wa.bottom - h - 60, w, h,
