@@ -1226,8 +1226,8 @@ static void overlay_render(void) {
                 default: glyph[0] = 0xE7C9; break;  /* generic */
             }
             BYTE ir2 = fg, ig2 = fg, ib2 = fg;
-            if (g_devs[i].pct < 5) { ir2 = 231; ig2 = 76; ib2 = 60; }
-            else if (g_devs[i].pct < 20) { ir2 = 243; ig2 = 156; ib2 = 18; }
+            if (g_devs[i].pct <= 15) { ir2 = 231; ig2 = 76; ib2 = 60; }
+            else if (g_devs[i].pct <= 30) { ir2 = 243; ig2 = 156; ib2 = 18; }
             else if (g_devs[i].charging) { ir2 = 46; ig2 = 204; ib2 = 113; }
             SolidBrush icol(Color(255, ir2, ig2, ib2));
             RectF ir(x, 0.0f, 24.0f, (REAL)h);
