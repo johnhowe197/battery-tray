@@ -1608,7 +1608,7 @@ int wmain(int argc, WCHAR **argv) {
     g_icon = make_icon(-1, 0);
     nid.hIcon = g_icon;
     wcscpy(nid.szTip, L"无线外设电量");
-    BOOL added = Shell_NotifyIconW(NIM_ADD, &nid);
+    BOOL added = 0;   /* the taskbar overlay strip is the UI; the shell tray icon is not used */
     DWORD add_err = GetLastError();
     bt_log(L"start pid=%lu NIM_ADD=%d err=%lu", (unsigned long)GetCurrentProcessId(), (int)added, (unsigned long)add_err);
     if (!added) {
