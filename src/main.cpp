@@ -1305,6 +1305,18 @@ static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         return 0;
     }
     case WM_TIMER:
+        if (wp == 1) {
+            if (g_ovx < 0) {
+                int ax = 0, ay = 0, aw = 0, ah = 0;
+                overlay_auto_pos(&ax, &ay, &aw, &ah);
+                RECT wr = {0, 0, 0, 0};
+                GetWindowRect(hwnd, &wr);
+                if (wr.left != ax || wr.top != ay || (wr.right - wr.left) != aw || (wr.bottom - wr.top) != ah) {
+                    SetWindowPos(hwnd, HWND_TOPMOST, ax, ay, aw, ah, SWP_NOACTIVATE);
+                }
+            }
+            return 0;
+        }
         update_tray();
         return 0;
     case WM_DESTROY:
@@ -1333,6 +1345,7 @@ static void overlay_create(void) {
     if (g_overlay) {
         ShowWindow(g_overlay, SW_SHOWNOACTIVATE);
         overlay_render();
+        SetTimer(g_overlay, 1, 500, NULL);
     }
 }
 
