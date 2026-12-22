@@ -526,15 +526,17 @@ static HANDLE rap_find_open(void) {
     return found;
 }
 
+static void rap_load_cache(void) {
+    /* restore last known value so the mouse shows right after a restart */
+    int last = (int)GetPrivateProfileIntW(L"rapoo", L"last", -1, g_ini);
+    if (last >= 0 && last <= 100) {
+        InterlockedExchange(&g_rap_pct, last);
+        g_rap_ts = GetTickCount64();
+    }
+}
+
 static DWORD WINAPI rap_listener(LPVOID param) {
     (void)param;
-    {   /* restore last known value so the mouse shows right after a restart */
-        int last = (int)GetPrivateProfileIntW(L"rapoo", L"last", -1, g_ini);
-        if (last >= 0 && last <= 100) {
-            InterlockedExchange(&g_rap_pct, last);
-            g_rap_ts = GetTickCount64();
-        }
-    }
     for (;;) {
         if (g_rap_handle == INVALID_HANDLE_VALUE) {
             g_rap_handle = rap_find_open();
@@ -556,9 +558,11 @@ static DWORD WINAPI rap_listener(LPVOID param) {
                 nb[7] = 0;
                 WritePrivateProfileStringW(L"rapoo", L"last", nb, g_ini);
             }
+            int was_missing = (g_rap_pct < 0);
             InterlockedExchange(&g_rap_pct, in[6]);
             InterlockedExchange(&g_rap_chg, (in[5] == 2));
             g_rap_ts = GetTickCount64();
+            if (was_missing && g_wake) SetEvent(g_wake);
         } else if (g_rap_ts && GetTickCount64() - g_rap_ts > 3600000ULL) {
             CloseHandle(g_rap_handle);
             g_rap_handle = INVALID_HANDLE_VALUE;
@@ -1147,8 +1151,8 @@ static void overlay_render(void) {
     Graphics g(&bmp);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetTextRenderingHint(TextRenderingHintAntiAlias);
-    /* alpha=1 background: invisible, but keeps the whole window hit-testable */
-    g.Clear(Color(1, 0, 0, 0));
+    /* alpha=2 background: virtually invisible, keeps the whole window hit-testable */
+    g.Clear(Color(2, 0, 0, 0));
 
     int lowest = -1, charging = 0;
     for (int i = 0; i < g_dev_count; ++i) {
@@ -1330,6 +1334,7 @@ static void overlay_create(void) {
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
     wc.cbSize = sizeof(wc);
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = overlay_proc;
     wc.hInstance = GetModuleHandleW(NULL);
     wc.hCursor = LoadCursorW(NULL, IDC_HAND);
@@ -1631,6 +1636,7 @@ int wmain(int argc, WCHAR **argv) {
 
     if (g_use_overlay) overlay_create();
     g_wake = CreateEventW(NULL, TRUE, FALSE, NULL);
+    rap_load_cache();   /* load cached mouse reading synchronously before first scan */
     CreateThread(NULL, 0, rap_listener, NULL, 0, NULL);
     CreateThread(NULL, 0, scan_worker, NULL, 0, NULL);
 
