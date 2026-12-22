@@ -577,6 +577,164 @@ static void scan_rapoo(void) {
     }
 }
 
+/* ----------------------------------------------------- DJI Mic Mini USB RX */
+/* Reads transmitter battery from DJI Wireless Mic Rx (VID_2CA3 PID_4011 MI_06)
+ * via WinUSB when Zadig/WinUSB is bound to Interface 6. Loads winusb.dll dynamically
+ * so there is no extra link/runtime dependency. */
+typedef BOOL (WINAPI *pfn_WinUsb_Initialize)(HANDLE, PVOID *);
+typedef BOOL (WINAPI *pfn_WinUsb_Free)(PVOID);
+typedef BOOL (WINAPI *pfn_WinUsb_SetPipePolicy)(PVOID, UCHAR, ULONG, ULONG, PVOID);
+typedef BOOL (WINAPI *pfn_WinUsb_ReadPipe)(PVOID, UCHAR, PUCHAR, ULONG, PULONG, LPOVERLAPPED);
+
+static int dji_find_winusb_path(WCHAR *out_path, DWORD out_chars) {
+    out_path[0] = 0;
+    HDEVINFO set = SetupDiGetClassDevsW(NULL, L"USB", NULL, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+    if (set == INVALID_HANDLE_VALUE) return 0;
+    GUID iface_guid;
+    memset(&iface_guid, 0, sizeof(iface_guid));
+    int have_guid = 0;
+    for (DWORD i = 0; ; ++i) {
+        SP_DEVINFO_DATA info;
+        memset(&info, 0, sizeof(info));
+        info.cbSize = sizeof(info);
+        if (!SetupDiEnumDeviceInfo(set, i, &info)) break;
+        WCHAR id[256] = {0};
+        if (!SetupDiGetDeviceInstanceIdW(set, &info, id, 255, NULL)) continue;
+        if (!wcsstr(id, L"VID_2CA3&PID_4011&MI_06")) continue;
+        HKEY rk = SetupDiOpenDevRegKey(set, &info, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+        if (rk != INVALID_HANDLE_VALUE) {
+            WCHAR gbuf[256] = {0};
+            DWORD gsz = sizeof(gbuf), gtype = 0;
+            if (RegQueryValueExW(rk, L"DeviceInterfaceGUIDs", NULL, &gtype, (BYTE *)gbuf, &gsz) == ERROR_SUCCESS &&
+                gbuf[0]) {
+                if (CLSIDFromString(gbuf, &iface_guid) == S_OK) have_guid = 1;
+            }
+            RegCloseKey(rk);
+        }
+        break;
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    if (!have_guid) return 0;
+
+    HDEVINFO iset = SetupDiGetClassDevsW(&iface_guid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (iset == INVALID_HANDLE_VALUE) return 0;
+    int ok = 0;
+    for (DWORD i = 0; ; ++i) {
+        SP_DEVICE_INTERFACE_DATA ifd;
+        memset(&ifd, 0, sizeof(ifd));
+        ifd.cbSize = sizeof(ifd);
+        if (!SetupDiEnumDeviceInterfaces(iset, NULL, &iface_guid, i, &ifd)) break;
+        DWORD need = 0;
+        SetupDiGetDeviceInterfaceDetailW(iset, &ifd, NULL, 0, &need, NULL);
+        if (need < 8) continue;
+        SP_DEVICE_INTERFACE_DETAIL_DATA_W *det = (SP_DEVICE_INTERFACE_DETAIL_DATA_W *)malloc(need);
+        if (!det) continue;
+        det->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (SetupDiGetDeviceInterfaceDetailW(iset, &ifd, det, need, NULL, NULL)) {
+            wcsncpy(out_path, det->DevicePath, out_chars - 1);
+            out_path[out_chars - 1] = 0;
+            ok = 1;
+            free(det);
+            break;
+        }
+        free(det);
+    }
+    SetupDiDestroyDeviceInfoList(iset);
+    return ok;
+}
+
+static void scan_dji_rx(void) {
+    static const int gauge_pct[8] = {-1, 100, 85, 70, 55, 40, 20, 5};
+    static HMODULE mod = NULL;
+    static int mod_tried = 0;
+    static pfn_WinUsb_Initialize fn_init = NULL;
+    static pfn_WinUsb_Free fn_free = NULL;
+    static pfn_WinUsb_SetPipePolicy fn_pol = NULL;
+    static pfn_WinUsb_ReadPipe fn_read = NULL;
+    if (!mod_tried) {
+        mod_tried = 1;
+        mod = LoadLibraryW(L"winusb.dll");
+        if (mod) {
+            fn_init = (pfn_WinUsb_Initialize)GetProcAddress(mod, "WinUsb_Initialize");
+            fn_free = (pfn_WinUsb_Free)GetProcAddress(mod, "WinUsb_Free");
+            fn_pol  = (pfn_WinUsb_SetPipePolicy)GetProcAddress(mod, "WinUsb_SetPipePolicy");
+            fn_read = (pfn_WinUsb_ReadPipe)GetProcAddress(mod, "WinUsb_ReadPipe");
+        }
+    }
+    if (!fn_init || !fn_free || !fn_pol || !fn_read) return;
+
+    WCHAR path[512] = {0};
+    if (!dji_find_winusb_path(path, 512)) return;
+
+    HANDLE h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+
+    PVOID wu = NULL;
+    if (!fn_init(h, &wu)) { CloseHandle(h); return; }
+
+    ULONG timeout_ms = 400;
+    fn_pol(wu, 0x86, 3 /* PIPE_TRANSFER_TIMEOUT */, sizeof(timeout_ms), &timeout_ms);
+
+    BYTE acc[2048];
+    int acc_len = 0;
+    int got_tx = 0;
+    ULONGLONG deadline = GetTickCount64() + 1800ULL;
+    while (GetTickCount64() < deadline && !got_tx) {
+        BYTE chunk[512];
+        ULONG nread = 0;
+        if (!fn_read(wu, 0x86, chunk, sizeof(chunk), &nread, NULL) || nread == 0) continue;
+        if (acc_len + (int)nread > (int)sizeof(acc)) acc_len = 0;
+        memcpy(acc + acc_len, chunk, nread);
+        acc_len += (int)nread;
+
+        int pos = 0;
+        while (pos + 12 <= acc_len) {
+            if (acc[pos] != 0x55) { pos++; continue; }
+            int ln = acc[pos + 1];
+            if (ln < 12 || ln > 256) { pos++; continue; }
+            if (pos + ln > acc_len) break;
+            if ((ln == 54 || ln == 86 || ln == 118) &&
+                acc[pos + 2] == 0x04 &&
+                acc[pos + 9] == 0x5B && acc[pos + 10] == 0x03 && acc[pos + 11] == 0x03) {
+                int ntx = (ln >= 86) ? (ln - 54) / 32 : 0;
+                for (int k = 0; k < ntx && k < 2; ++k) {
+                    const BYTE *s = acc + pos + 52 + k * 32;
+                    if (s[0] != 0x02 || (s[1] != 1 && s[1] != 2) || s[5] != 0x1A) continue;
+                    int code = (s[7] >> 2) & 0x07;
+                    int pct = gauge_pct[code];
+                    int chg = (s[7] & 0x02) ? 1 : 0;
+                    if (pct >= 0) {
+                        WCHAR name[64];
+                        if (ntx > 1) _snwprintf(name, 63, L"DJI Mic Mini 2 TX%d", (int)s[1]);
+                        else wcscpy(name, L"DJI Mic Mini 2");
+                        name[63] = 0;
+                        static int last_pct[2] = {-1, -1};
+                        static int last_chg[2] = {-1, -1};
+                        int idx = s[1] - 1;
+                        if (pct != last_pct[idx] || chg != last_chg[idx]) {
+                            last_pct[idx] = pct;
+                            last_chg[idx] = chg;
+                            bt_log(L"dji_rx %ls code=%d pct=%d%% chg=%d", name, code, pct, chg);
+                        }
+                        add_dev(name, pct, chg, 5);
+                        got_tx++;
+                    }
+                }
+            }
+            pos += ln;
+        }
+        if (pos > 0 && pos < acc_len) {
+            memmove(acc, acc + pos, acc_len - pos);
+            acc_len -= pos;
+        } else if (pos >= acc_len) {
+            acc_len = 0;
+        }
+    }
+    fn_free(wu);
+    CloseHandle(h);
+}
+
 /* ---------------------------------------------------------------- Bluetooth */
 static const DEVPROPKEY BT_BATTERY_KEY = {
     {0x104EA319u, 0x6EE2u, 0x4701u, {0xBD, 0x47, 0x8D, 0xDB, 0xF4, 0x25, 0xBB, 0xE5}}, 2
@@ -815,6 +973,7 @@ static void rescan(void) {
     static int cache_n = 0;
     g_scan_count = 0;
     scan_rapoo();
+    scan_dji_rx();
     scan_logitech();
     scan_bluetooth();
 
