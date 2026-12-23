@@ -1469,14 +1469,25 @@ static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     }
     case WM_TIMER:
         if (wp == 1) {
+            int behind_tray = 0;
+            HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
+            if (tray) {
+                for (HWND prev = GetWindow(hwnd, GW_HWNDPREV); prev; prev = GetWindow(prev, GW_HWNDPREV)) {
+                    if (prev == tray) { behind_tray = 1; break; }
+                }
+            }
             if (g_ovx < 0) {
                 int ax = 0, ay = 0, aw = 0, ah = 0;
                 overlay_auto_pos(&ax, &ay, &aw, &ah);
                 RECT wr = {0, 0, 0, 0};
                 GetWindowRect(hwnd, &wr);
-                if (wr.left != ax || wr.top != ay || (wr.right - wr.left) != aw || (wr.bottom - wr.top) != ah) {
+                if (behind_tray || wr.left != ax || wr.top != ay ||
+                    (wr.right - wr.left) != aw || (wr.bottom - wr.top) != ah) {
                     SetWindowPos(hwnd, HWND_TOPMOST, ax, ay, aw, ah, SWP_NOACTIVATE);
                 }
+            } else if (behind_tray) {
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
             return 0;
         }
